@@ -395,6 +395,14 @@
 
   /* ---------- QR reference sheet: 4x5 grid, 20 per page (modal + print) ---------- */
   .qr-list-modal{ max-width:520px; width:100%; max-height:86vh; display:flex; flex-direction:column; }
+  .undo-group{ display:flex; gap:6px; align-items:center; }
+  #undoBtn:disabled{ opacity:.45; cursor:not-allowed; }
+  .undo-row{ display:flex; align-items:center; justify-content:space-between; gap:10px; padding:9px 8px; border-top:1px solid var(--line); }
+  .undo-row:first-child{ border-top:none; }
+  .undo-label{ font-size:13px; font-weight:700; }
+  .undo-time{ font-size:11.5px; color:var(--ink-faint); }
+  .sort-row{ display:flex; align-items:center; gap:10px; margin:2px 0 10px; }
+  .sort-label{ font-size:12.5px; color:var(--ink-soft); font-weight:500; }
   .qr-size-row{ display:flex; align-items:center; gap:8px; font-size:12.5px; color:var(--ink-soft); margin:0 0 6px; }
   .qr-size-row select{ border:1px solid var(--line); border-radius:7px; padding:5px 8px; background:var(--panel-2); color:var(--ink); }
   .app-version{ margin-top:28px; text-align:center; font-size:11px; color:var(--ink-faint); }
@@ -473,6 +481,10 @@
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
       <input type="text" id="searchInput" placeholder="店舗名・番号で検索">
     </div>
+    <div class="undo-group">
+      <button class="btn small" id="undoBtn" data-action="undo-last" disabled>↶ 元に戻す</button>
+      <button class="btn small ghost" data-action="open-undo-history">操作履歴・バックアップ</button>
+    </div>
   </div>
 
   <div class="legend" id="legendRow"></div>
@@ -487,7 +499,7 @@
 (function(){
   "use strict";
 
-  var APP_VERSION = "2026.12.01-b（QR印刷サイズ選択・白紙ページ解消）";
+  var APP_VERSION = "2026.12.03-a（入力中に画面が作り直されて文字が消える問題を修正）";
   var STORE_COUNT = 41;
 
   var STATUSES = {
@@ -536,6 +548,7 @@
   var quickReport = null; // {storeId, machineId} when opened via QR deep link
   var quickReportDone = null; // null | "error" | "resolved"
   var quickShowExtraForm = false;
+  var machineSortMode = (function(){ try{ var v = localStorage.getItem("laundry_machine_sort"); return (v === "type" || v === "registered") ? v : "number"; }catch(e){ return "number"; } })();
   var quickStore = null;        // {storeId} when opened from a store-level QR
   var addingEvent = false;
   var editingEventId = null;
@@ -866,6 +879,177 @@
     return row;
   }
 
+  /* ---------------- 元に戻す（直前の自分の操作を取り消す）・バックアップ ---------------- */
+  var undoCtx = null;          // 操作中は、その操作で書き換えた行の「元の状態」をここに記録する
+  var pendingUndoLabel = null; // 次の updateStoreEvents を「元に戻せる操作」として記録するときのラベル
+  var undoStack = [];          // 新しい操作ほど後ろ
+  var UNDO_KEY = "laundry_undo_v1";
+  var UNDO_MAX = 20;
+
+  function loadUndoStack(){
+    try{
+      var raw = localStorage.getItem(UNDO_KEY);
+      var arr = raw ? JSON.parse(raw) : [];
+      undoStack = Array.isArray(arr) ? arr : [];
+    }catch(e){ undoStack = []; }
+  }
+  function persistUndo(){
+    try{
+      var json = JSON.stringify(undoStack);
+      while(json.length > 1500000 && undoStack.length > 1){ undoStack.shift(); json = JSON.stringify(undoStack); }
+      localStorage.setItem(UNDO_KEY, json);
+    }catch(e){ /* 保存できなくても、このページを開いている間は元に戻せる */ }
+  }
+
+  async function withUndo(label, fn){
+    var prev = undoCtx;
+    var ctx = { id: genId(), label: label, ts: Date.now(), steps: [] };
+    undoCtx = ctx;
+    try{ return await fn(); }
+    finally{
+      undoCtx = prev;
+      if(ctx.steps.length){
+        undoStack.push(ctx);
+        while(undoStack.length > UNDO_MAX) undoStack.shift();
+        persistUndo();
+        renderUndoButton();
+      }
+    }
+  }
+
+  function storeLabel(text){
+    var s = storesMap.get(selectedStoreId);
+    return text + (s ? "（" + s.name + "）" : "");
+  }
+
+  async function applyUndoStep(s){
+    var col = db.collection(s.c);
+    if(s.op === "restore"){ await withRetry(function(){ return col.doc(s.id).set(s.before); }); }
+    else if(s.op === "remove"){ await withRetry(function(){ return col.doc(s.id).delete(); }); }
+    else if(s.op === "removeMany"){ await withRetry(function(){ return col.deleteMany(s.ids); }); }
+  }
+
+  // 一番新しい操作から、idx番目の操作まで順番に元に戻す
+  async function runUndo(idx){
+    if(!db) return;
+    refetchSuspended = true;
+    var done = 0;
+    try{
+      while(undoStack.length > idx){
+        var rec = undoStack[undoStack.length - 1];
+        for(var i = rec.steps.length - 1; i >= 0; i--){ await applyUndoStep(rec.steps[i]); }
+        undoStack.pop(); done++;
+        persistUndo();
+      }
+      refetchSuspended = false;
+      Object.keys(refetchers).forEach(function(k){ refetchers[k](); });
+      renderUndoButton();
+      alert("元に戻しました（" + done + "件）。");
+    }catch(err){
+      console.error(err);
+      refetchSuspended = false;
+      Object.keys(refetchers).forEach(function(k){ refetchers[k](); });
+      renderUndoButton();
+      alert("元に戻せませんでした。通信状態を確認して、もう一度お試しください。\n\n原因：" + errText(err));
+    }
+  }
+
+  async function undoLast(){
+    if(!undoStack.length) return;
+    var top = undoStack[undoStack.length - 1];
+    if(!confirm("直前の操作を元に戻しますか？\n\n" + top.label)) return;
+    await runUndo(undoStack.length - 1);
+  }
+
+  function renderUndoButton(){
+    var b = document.getElementById("undoBtn");
+    if(!b) return;
+    var top = undoStack.length ? undoStack[undoStack.length - 1] : null;
+    b.disabled = !top;
+    b.title = top ? "直前の操作を元に戻します：" + top.label : "元に戻せる操作はありません";
+  }
+
+  function fmtClock(ts){
+    var d = new Date(ts);
+    return d.getFullYear()+"/"+pad2(d.getMonth()+1)+"/"+pad2(d.getDate())+" "+pad2(d.getHours())+":"+pad2(d.getMinutes());
+  }
+
+  function showUndoHistory(){
+    var wrap = document.createElement("div");
+    wrap.className = "modal-backdrop";
+    var items = undoStack.map(function(r, i){ return { r:r, i:i }; }).reverse();
+    var list = items.length ? items.map(function(x, n){
+      return '<div class="undo-row"><div class="undo-info"><div class="undo-label">'+escapeHtml(x.r.label)+'</div><div class="undo-time mono">'+escapeHtml(fmtClock(x.r.ts))+'</div></div>'+
+        '<button class="btn small'+(n === 0 ? " primary" : "")+'" data-undo-idx="'+x.i+'">'+(n === 0 ? "元に戻す" : "ここまで元に戻す")+'</button></div>';
+    }).join("") : '<div class="empty-note" style="padding:18px 6px;">元に戻せる操作はまだありません。</div>';
+    wrap.innerHTML =
+      '<div class="modal imp-modal">'+
+        '<h3 style="margin:0 0 4px;font-size:15px;">操作履歴（元に戻す）</h3>'+
+        '<p class="imp-note" style="margin:0;">このパソコンで行った、機械・店舗・出来事などの操作を、新しい順に最大'+UNDO_MAX+'件まで残しています。「ここまで元に戻す」を押すと、その操作より新しい操作もまとめて元に戻ります。</p>'+
+        '<div class="imp-scroll">'+list+'</div>'+
+        '<p class="imp-note">※QRコードからの報告（エラー・出来事・対応の記録）は、元に戻す対象外です。</p>'+
+        '<div class="actions">'+
+          '<button class="btn" id="undoBackup">'+iconExcel()+' バックアップ（Excel）を保存</button>'+
+          '<button class="btn ghost" id="undoClose">閉じる</button>'+
+        '</div>'+
+      '</div>';
+    document.body.appendChild(wrap);
+    function close(){ wrap.remove(); }
+    wrap.addEventListener("click", function(e){ if(e.target === wrap) close(); });
+    document.getElementById("undoClose").addEventListener("click", close);
+    document.getElementById("undoBackup").addEventListener("click", exportBackupExcel);
+    wrap.querySelectorAll("[data-undo-idx]").forEach(function(btn){
+      btn.addEventListener("click", async function(){
+        var idx = parseInt(btn.getAttribute("data-undo-idx"), 10);
+        var count = undoStack.length - idx;
+        var target = undoStack[idx];
+        if(!confirm(count > 1 ? "「" + target.label + "」と、それより新しい操作 合計" + count + "件を元に戻します。よろしいですか？" : "「" + target.label + "」を元に戻します。よろしいですか？")) return;
+        close();
+        await runUndo(idx);
+      });
+    });
+  }
+
+  // 全データのバックアップ（Excel）。1枚目は「全店舗機械一覧」の取り込み用ひな形と同じ形式です
+  function exportBackupExcel(){
+    if(!window.XLSX){ alert("Excel出力機能の読み込みに失敗しました。ページを再読み込みしてください。"); return; }
+    try{
+      var wb = XLSX.utils.book_new();
+      var stores = storesSorted();
+      var r1 = [["店舗名","機械番号","種別","メーカー・型番","シリアル番号","容量","設置日","メモ"]];
+      var r2 = [["店舗名","機械番号","種別","メーカー・型番","発生日","エラー番号","エラー内容","現在の状態","業者名","業者への連絡日時","訪問予定日","訪問日","対応内容","復旧日時","担当者","お客様対応・備考"]];
+      stores.forEach(function(s){
+        var ms = machinesForStore(s.id);
+        if(!ms.length) r1.push([s.name,"","","","","","",""]);
+        ms.forEach(function(m){
+          r1.push([s.name, m.machineNo || "", m.type || "", m.model || "", m.serial || "", m.capacityKg || "", fmtDate(m.installDate), m.notes || ""]);
+          (Array.isArray(m.repairs) ? m.repairs : []).forEach(function(r){
+            r2.push([s.name, m.machineNo || "", m.type || "", m.model || "", fmtDate(r.date), r.errorCode || "", r.errorDescription || "",
+              (STATUSES[normalizeStatus(r.resultStatus)] || {}).label || "", r.vendorName || "", fmtDateTime(r.vendorContactedAt),
+              r.visitScheduledAt || "", r.visitedAt || "", r.responseNotes || r.description || "", fmtDateTime(r.resolvedAt), r.handledBy || "", r.notes || ""]);
+          });
+        });
+      });
+      var w1 = XLSX.utils.aoa_to_sheet(r1);
+      w1["!cols"] = [{wch:20},{wch:10},{wch:22},{wch:22},{wch:16},{wch:22},{wch:12},{wch:20}];
+      XLSX.utils.book_append_sheet(wb, w1, "全店舗機械一覧");
+      if(r2.length > 1){
+        var w2 = XLSX.utils.aoa_to_sheet(r2);
+        w2["!cols"] = r2[0].map(function(h){ return { wch: Math.max(10, h.length * 2) }; });
+        XLSX.utils.book_append_sheet(wb, w2, "エラー・修理履歴");
+      }
+      var evs = allEvents();
+      if(evs.length) buildEventSheets(wb, evs, true);
+      var codes = Array.from(errorCodesMap.values()).sort(function(a,b){ return String(a.code).localeCompare(String(b.code)); });
+      if(codes.length){
+        var w3 = XLSX.utils.aoa_to_sheet([["エラー番号","内容"]].concat(codes.map(function(c){ return [c.code, c.description || ""]; })));
+        w3["!cols"] = [{wch:12},{wch:40}];
+        XLSX.utils.book_append_sheet(wb, w3, "エラーコード表");
+      }
+      XLSX.writeFile(wb, "設備管理_バックアップ_" + new Date().toISOString().slice(0,10) + ".xlsx");
+    }catch(err){ console.error(err); alert("バックアップの作成に失敗しました。\n\n原因：" + errText(err)); }
+  }
+
   var refetchers = {}; // table -> function() that re-fetches and re-renders that collection
   var refetchSuspended = false; // true while a bulk import is writing (one refetch at the end instead)
 
@@ -874,6 +1058,12 @@
       var table = tableNameFor(name);
       var idCol = idColumnFor(name);
       function poke(){ if(!refetchSuspended && refetchers[table]) refetchers[table](); }
+      function recordStep(step){ if(undoCtx) undoCtx.steps.push(step); }
+      function beforeRow(id){
+        var map = name === "stores" ? storesMap : name === "machines" ? machinesMap : name === "errorCodes" ? errorCodesMap : null;
+        var r = map ? map.get(id) : null;
+        return r ? JSON.parse(JSON.stringify(r)) : null;
+      }
       return {
         doc: function(id){
           return {
@@ -883,21 +1073,27 @@
               return { exists: !!res.data, data: function(){ return res.data ? fromDbRow(name, res.data) : undefined; } };
             },
             set: async function(obj){
+              var before = beforeRow(id);
               var payload = toDbRow(name, obj);
               payload[idCol] = id;
               var res = await client.from(table).upsert(payload, { onConflict: idCol });
               if(res.error) throw res.error;
+              recordStep(before ? { c:name, id:id, op:"restore", before:before } : { c:name, id:id, op:"remove" });
               poke();
             },
             update: async function(obj){
+              var before = beforeRow(id);
               var payload = toDbRow(name, obj);
               var res = await client.from(table).update(payload).eq(idCol, id);
               if(res.error) throw res.error;
+              if(before) recordStep({ c:name, id:id, op:"restore", before:before });
               poke();
             },
             delete: async function(){
+              var before = beforeRow(id);
               var res = await client.from(table).delete().eq(idCol, id);
               if(res.error) throw res.error;
+              if(before) recordStep({ c:name, id:id, op:"restore", before:before });
               poke();
             }
           };
@@ -906,13 +1102,25 @@
           var payload = toDbRow(name, obj);
           var res = await client.from(table).insert(payload).select().single();
           if(res.error) throw res.error;
+          recordStep({ c:name, id:res.data[idCol], op:"remove" });
           poke();
           return { id: res.data[idCol] };
         },
         addMany: async function(objs){
           var payload = objs.map(function(o){ return toDbRow(name, o); });
-          var res = await client.from(table).insert(payload);
+          var res = await client.from(table).insert(payload).select(idCol);
           if(res.error) throw res.error;
+          var ids = (res.data || []).map(function(r){ return r[idCol]; });
+          if(ids.length) recordStep({ c:name, op:"removeMany", ids:ids });
+          poke();
+          return ids;
+        },
+        deleteMany: async function(ids){
+          for(var i=0;i<ids.length;i+=100){
+            var chunk = ids.slice(i, i+100);
+            var res = await client.from(table).delete().in(idCol, chunk);
+            if(res.error) throw res.error;
+          }
           poke();
         },
         list: async function(){
@@ -953,6 +1161,7 @@
   document.addEventListener("DOMContentLoaded", init);
 
   async function init(){
+    loadUndoStack();
     wireStaticEvents();
     var ver = document.getElementById("appVersion");
     if(ver) ver.textContent = "バージョン " + APP_VERSION;
@@ -1047,7 +1256,7 @@
       snap.docs.forEach(function(d){ m.set(d.id, Object.assign({id:d.id}, d.data())); });
       storesMap = m;
       clearDbWarning();
-      render();
+      renderFromData();
     }, function(err){ console.error("stores sub error", err); showDbWarning("stores: " + errText(err)); });
   }
 
@@ -1056,7 +1265,7 @@
       var m = new Map();
       snap.docs.forEach(function(d){ m.set(d.id, Object.assign({id:d.id}, d.data())); });
       machinesMap = m;
-      render();
+      renderFromData();
     }, function(err){ console.error("machines sub error", err); showDbWarning("machines: " + errText(err)); });
   }
 
@@ -1065,7 +1274,7 @@
       var m = new Map();
       snap.docs.forEach(function(d){ m.set(d.id, Object.assign({code:d.id}, d.data())); });
       errorCodesMap = m;
-      if(view === "errorcodes") renderErrorCodes();
+      if(view === "errorcodes"){ if(userIsTyping()) renderDeferred = true; else renderErrorCodes(); }
     }, function(err){ console.error("errorCodes sub error", err); showDbWarning("errorCodes: " + errText(err)); });
   }
 
@@ -1097,11 +1306,41 @@
     return arr;
   }
 
+  // 機械番号の並び替え用：①→1、⑬→13、「No.３」→3 のように数字として読み、番号のない機械は最後にします
+  function machineNoNumber(m){
+    var mm = String(m.machineNo || "").normalize("NFKC").match(/\d+/);
+    return mm ? parseInt(mm[0], 10) : null;
+  }
+  function compareMachinesByNo(a, b){
+    var na = machineNoNumber(a), nb = machineNoNumber(b);
+    if(na !== nb){
+      if(na === null) return 1;
+      if(nb === null) return -1;
+      return na - nb;
+    }
+    var sa = String(a.machineNo || "").normalize("NFKC"), sb = String(b.machineNo || "").normalize("NFKC");
+    var c = sa.localeCompare(sb, "ja", { numeric: true });
+    return c !== 0 ? c : ((a.createdAt || 0) - (b.createdAt || 0));
+  }
+  // mode: "number"（機械番号順）／"type"（種別ごと→機械番号順）／"registered"（登録した順）
+  function sortMachinesBy(arr, mode){
+    var out = arr.slice();
+    if(mode === "registered"){
+      out.sort(function(a,b){ return (a.createdAt || 0) - (b.createdAt || 0); });
+    } else if(mode === "type"){
+      out.sort(function(a,b){
+        var c = String(a.type || "").localeCompare(String(b.type || ""), "ja");
+        return c !== 0 ? c : compareMachinesByNo(a, b);
+      });
+    } else {
+      out.sort(compareMachinesByNo);
+    }
+    return out;
+  }
   function machinesForStore(storeId){
     var arr = [];
     machinesMap.forEach(function(m){ if(m.storeId === storeId) arr.push(m); });
-    arr.sort(function(a,b){ return (a.createdAt||0) - (b.createdAt||0); });
-    return arr;
+    return sortMachinesBy(arr, "number");   // QR一覧表・Excel・登録の重複チェックは、いつも機械番号順
   }
 
   function storeAggregateStatus(storeId){
@@ -1211,7 +1450,21 @@
 
   /* ---------------- render ---------------- */
 
+  // 入力欄にカーソルがある間は、通信で届いた最新データによる画面の作り直しを待たせる
+  // （作り直すと入力中の文字・変換の途中の状態が消えるため）。保存ボタンなど自分の操作による更新は、すぐ反映します。
+  var renderDeferred = false;
+  function userIsTyping(){
+    var a = document.activeElement;
+    return !!(a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) && a.closest && a.closest("#mainArea"));
+  }
+  function renderFromData(){
+    if(userIsTyping()){ renderDeferred = true; return; }
+    render();
+  }
+
   function render(){
+    renderDeferred = false;
+    renderUndoButton();
     var isQuick = (view === "quickreport" || view === "storereport");
     document.querySelector(".headerbar").style.display = isQuick ? "none" : "flex";
     document.getElementById("dbWarning").style.display = isQuick ? "none" : "block";
@@ -1354,7 +1607,7 @@
   function renderDetail(){
     var store = storesMap.get(selectedStoreId);
     if(!store){ view="grid"; selectedStoreId=null; renderGrid(); return; }
-    var machines = machinesForStore(selectedStoreId);
+    var machines = sortMachinesBy(machinesForStore(selectedStoreId), machineSortMode);
 
     var head =
       '<button class="backbtn" data-action="back-to-grid">'+
@@ -1392,7 +1645,13 @@
     if(machines.length === 0){
       listHtml = '<div class="empty-note">この店舗にはまだ機械が登録されていません。上の枠に一覧表をドロップするか、「＋ 機械を追加」から登録してください。</div>';
     } else {
-      listHtml = '<div class="machine-list">' + machines.map(renderMachineCard).join("") + '</div>';
+      var sortRow = machines.length > 1
+        ? '<div class="sort-row"><span class="sort-label">並び順</span><div class="sort-toggle">'+
+            [["number","機械番号順"],["type","種別ごと"],["registered","登録順"]].map(function(o){
+              return '<button data-action="set-machine-sort" data-sort="'+o[0]+'" class="'+(machineSortMode === o[0] ? "active" : "")+'">'+o[1]+'</button>';
+            }).join("")+'</div></div>'
+        : '';
+      listHtml = sortRow + '<div class="machine-list">' + machines.map(renderMachineCard).join("") + '</div>';
     }
 
     document.getElementById("mainArea").innerHTML = head + renderEventsPanel(store) + dropZone + addForm + listHtml;
@@ -1511,7 +1770,7 @@
         field("エラー番号","errorCode","text", null, entry.errorCode || "") +
         field("エラー内容","errorDescription","text", null, entry.errorDescription || "") +
         field("発生日","date","date", null, entry.date || new Date().toISOString().slice(0,10)) +
-        field("対応後の状態","resultStatus","select", STATUS_KEYS.map(function(k){return {v:k,l:STATUSES[k].label};}), normalizeStatus(entry.resultStatus) || "stopped") +
+        field("対応後の状態","resultStatus","select", STATUS_KEYS.map(function(k){return {v:k,l:STATUSES[k].label};}), (entry.resultStatus ? normalizeStatus(entry.resultStatus) : "stopped")) +
         field("業者名","vendorName","text", null, entry.vendorName || "") +
         field("業者への連絡日時","vendorContactedAt","datetime-local", null, entry.vendorContactedAt || "") +
         field("訪問予定日","visitScheduledAt","date", null, entry.visitScheduledAt || "") +
@@ -1778,11 +2037,15 @@
 
   // read the latest events from the DB, apply the change, write them back
   async function updateStoreEvents(storeId, mutate){
-    var snap = await withRetry(function(){ return db.collection("stores").doc(storeId).get(); });
-    var data = (snap.exists && snap.data()) ? snap.data() : {};
-    var cur = Array.isArray(data.events) ? data.events.slice() : [];
-    var next = mutate(cur);
-    await withRetry(function(){ return db.collection("stores").doc(storeId).update({ events: next }); });
+    var label = pendingUndoLabel; pendingUndoLabel = null;
+    async function run(){
+      var snap = await withRetry(function(){ return db.collection("stores").doc(storeId).get(); });
+      var data = (snap.exists && snap.data()) ? snap.data() : {};
+      var cur = Array.isArray(data.events) ? data.events.slice() : [];
+      var next = mutate(cur);
+      await withRetry(function(){ return db.collection("stores").doc(storeId).update({ events: next }); });
+    }
+    return label ? withUndo(label, run) : run();
   }
 
   // add one 対応中 / 対応済 record to an event; "対応済" closes it, "対応中" keeps/reopens it
@@ -2043,13 +2306,12 @@
           renderTimeline(e, false)+
           '<div class="form-grid" style="margin-top:12px;">'+
             field("種別","kind","select", [{v:"progress",l:"対応中（手配・訪問予定など）"},{v:"done",l:"対応済（完了）"}], "progress")+
-            '<div class="field"><label>業者名・対応者</label><input type="text" list="vendorList" data-field="vendor" value="'+escapeHtml(rememberGet("laundry_vendor"))+'" placeholder="例：◯◯設備"></div>'+
+            '<div class="field"><label>業者名・対応者</label><input type="text" data-field="vendor" autocomplete="off" value="'+escapeHtml(rememberGet("laundry_vendor"))+'" placeholder="例：◯◯設備"></div>'+
           '</div>'+
           '<div class="field" style="margin-bottom:12px;"><label>内容</label><textarea data-field="notes" placeholder="例：11/20に訪問予定／排水管を修理して完了"></textarea></div>'+
           '<div class="form-actions"><button class="btn primary" data-action="save-event-response-quick" data-id="'+escapeHtml(store.id)+'" data-event-id="'+escapeHtml(e.id)+'" style="width:100%;justify-content:center;">対応を記録する</button></div>'+
         '</div>';
       });
-      html += vendorDatalist();
     }
 
     html += '<div class="quick-label">'+(open.length ? '別の出来事を報告する' : '状況を報告する')+'</div>'+
@@ -2137,7 +2399,7 @@
       if(quickShowExtraForm){
         html += '<div class="quick-card">'+
           '<h3 style="margin:0 0 12px;font-size:14px;font-weight:700;">追加の不具合を報告する</h3>'+
-          '<div class="field" style="margin-bottom:16px;"><label>エラー番号</label><input type="text" inputmode="numeric" data-field="errorCode" placeholder="機械の表示パネルに出ている番号を入力"></div>'+
+          '<div class="field" style="margin-bottom:16px;"><label>エラー番号</label><input type="text" data-field="errorCode" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="機械の表示パネルに出ている番号・記号を入力"></div>'+
           '<div class="field" style="margin-bottom:16px;"><label>お客様対応（返金・連絡など、あれば）</label><textarea data-field="notes" placeholder="例：500円を返金した／お客様に折り返し連絡が必要"></textarea></div>'+
           '<div class="form-actions"><button class="btn primary" data-action="save-quick-error" data-id="'+machine.id+'" style="width:100%;justify-content:center;">追加で報告する</button></div>'+
         '</div>';
@@ -2146,7 +2408,7 @@
       // Normal flow: machine is usable, anyone finding a problem reports it here.
       html += '<div class="quick-card">'+
         '<h3 style="margin:0 0 12px;font-size:14px;font-weight:700;">エラーを報告する</h3>'+
-        '<div class="field" style="margin-bottom:16px;"><label>エラー番号</label><input type="text" inputmode="numeric" data-field="errorCode" placeholder="機械の表示パネルに出ている番号を入力"></div>'+
+        '<div class="field" style="margin-bottom:16px;"><label>エラー番号</label><input type="text" data-field="errorCode" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="機械の表示パネルに出ている番号・記号を入力"></div>'+
         '<div class="field" style="margin-bottom:16px;"><label>お客様対応（返金・連絡など、あれば）</label><textarea data-field="notes" placeholder="例：500円を返金した／お客様に折り返し連絡が必要"></textarea></div>'+
         '<div class="form-actions"><button class="btn primary" data-action="save-quick-error" data-id="'+machine.id+'" style="width:100%;justify-content:center;">エラーを報告する</button></div>'+
       '</div>';
@@ -2393,7 +2655,7 @@
           };
         });
         try{
-          await db.collection("machines").addMany(payloads);
+          await withUndo("機械の一括登録（" + (store ? store.name : "") + "・" + toAdd.length + "台）", function(){ return db.collection("machines").addMany(payloads); });
           close();
         }catch(err){
           console.error(err);
@@ -2643,6 +2905,7 @@
       var base = Date.now(), seq = 0;
       refetchSuspended = true;   // avoid a burst of refetches while writing many rows
       try{
+        await withUndo("全店舗の一括登録（" + plan.length + "店舗・" + totalMachines + "台）", async function(){
         for(var i=0;i<plan.length;i++){
           var p = plan[i];
           runBtn.textContent = "登録中… ("+(i+1)+"/"+plan.length+")";
@@ -2660,6 +2923,7 @@
             seq += p.add.length;
           }
         }
+        });
         refetchSuspended = false;
         Object.keys(refetchers).forEach(function(k){ refetchers[k](); });
         close();
@@ -2891,6 +3155,10 @@
     });
 
     document.getElementById("app").addEventListener("click", handleClick);
+    document.addEventListener("focusout", function(){
+      if(!renderDeferred) return;
+      setTimeout(function(){ if(renderDeferred && !userIsTyping()) render(); }, 300);
+    });
 
     window.addEventListener("dragover", function(e){
       if(!dragHasFiles(e)) return;
@@ -2986,10 +3254,12 @@
       if(!pendC.length || !db) return;
       if(!confirm("機械の型番の読み取りミス "+pendC.length+"件を訂正します。\n\n"+pendC.map(function(p){ return p.label; }).join("\n")+"\n\nよろしいですか？")) return;
       try{
-        for(var ci=0;ci<pendC.length;ci++){
-          var pc = pendC[ci];
-          await withRetry(function(){ return db.collection("machines").doc(pc.id).update({ model: pc.to, updatedAt: Date.now() }); });
-        }
+        await withUndo("型番の訂正（" + pendC.length + "件）", async function(){
+          for(var ci=0;ci<pendC.length;ci++){
+            var pc = pendC[ci];
+            await withRetry(function(){ return db.collection("machines").doc(pc.id).update({ model: pc.to, updatedAt: Date.now() }); });
+          }
+        });
         alert("訂正しました。");
       }catch(err){ console.error(err); alert("訂正に失敗しました。\n\n原因：" + errText(err)); }
       return;
@@ -3081,7 +3351,7 @@
       var delCode = target.getAttribute("data-code");
       if(!db) return;
       if(!confirm("エラーコード「"+delCode+"」を削除しますか？")) return;
-      try{ await db.collection("errorCodes").doc(delCode).delete(); }
+      try{ await withUndo("エラーコード「" + delCode + "」を削除", function(){ return db.collection("errorCodes").doc(delCode).delete(); }); }
       catch(err){ console.error(err); alert("削除に失敗しました。\n\n原因：" + errText(err)); }
       renderErrorCodes();
       return;
@@ -3095,15 +3365,25 @@
       if(!db) return;
       var originalCode = target.getAttribute("data-original-code");
       try{
-        if(originalCode && originalCode !== newCode){
-          await db.collection("errorCodes").doc(originalCode).delete();
-        }
-        await db.collection("errorCodes").doc(newCode).set({ code: newCode, description: newDesc, updatedAt: Date.now() });
+        await withUndo("エラーコード「" + newCode + "」を" + (originalCode ? "編集" : "追加"), async function(){
+          if(originalCode && originalCode !== newCode){
+            await db.collection("errorCodes").doc(originalCode).delete();
+          }
+          await db.collection("errorCodes").doc(newCode).set({ code: newCode, description: newDesc, updatedAt: Date.now() });
+        });
       }catch(err){ console.error(err); alert("保存に失敗しました。\n\n原因：" + errText(err)); }
       addingErrorCode = false; editingErrorCode = null;
       renderErrorCodes();
       return;
     }
+    if(action === "set-machine-sort"){
+      machineSortMode = target.getAttribute("data-sort") || "number";
+      try{ localStorage.setItem("laundry_machine_sort", machineSortMode); }catch(e){}
+      renderDetail();
+      return;
+    }
+    if(action === "undo-last"){ undoLast(); return; }
+    if(action === "open-undo-history"){ showUndoHistory(); return; }
     if(action === "toggle-add-event"){ addingEvent = !addingEvent; editingEventId = null; respondingEvent = null; renderDetail(); return; }
     if(action === "cancel-event-form"){ addingEvent = false; editingEventId = null; renderDetail(); return; }
     if(action === "edit-event"){ editingEventId = target.getAttribute("data-event-id"); addingEvent = false; respondingEvent = null; renderDetail(); return; }
@@ -3130,6 +3410,7 @@
       if(!db || !selectedStoreId) return;
       rememberSet("laundry_reporter", evVals.reporter || "");
       try{
+        pendingUndoLabel = storeLabel(evId ? "出来事を編集" : "出来事を追加");
         await updateStoreEvents(selectedStoreId, function(list){
           if(evId){
             return list.map(function(e){
@@ -3155,6 +3436,7 @@
       if(!(rVals.notes || "").trim() && !(rVals.vendor || "").trim()){ alert("業者名・対応者か、内容のどちらかを入力してください。"); return; }
       rememberSet("laundry_vendor", rVals.vendor || "");
       try{
+        pendingUndoLabel = storeLabel("出来事の対応（" + (rVals.kind === "done" ? "対応済" : "対応中") + "）を記録");
         await appendEventResponse(selectedStoreId, rEventId, {
           id: genId(), kind: rVals.kind === "done" ? "done" : "progress", at: rVals.at || nowLocalDatetime(),
           vendor: (rVals.vendor || "").trim(), notes: (rVals.notes || "").trim(), createdAt: Date.now(), source: "hq"
@@ -3170,6 +3452,7 @@
       if(!db || !selectedStoreId) return;
       if(!confirm("この対応の記録を削除しますか？（取り消せません）")) return;
       try{
+        pendingUndoLabel = storeLabel("出来事の対応の記録を削除");
         await updateStoreEvents(selectedStoreId, function(list){
           return list.map(function(e){
             if(e.id !== dEventId) return e;
@@ -3186,6 +3469,7 @@
       if(!db || !selectedStoreId) return;
       if(!confirm("この出来事を、対応の記録ごと削除しますか？（取り消せません）")) return;
       try{
+        pendingUndoLabel = storeLabel("出来事を削除");
         await updateStoreEvents(selectedStoreId, function(list){ return list.filter(function(e){ return e.id !== delId; }); });
       }catch(err){ console.error(err); alert("削除に失敗しました。\n\n原因：" + errText(err) + eventErrHint(err)); }
       return;
@@ -3309,7 +3593,7 @@
       var maxOrder = 0;
       storesMap.forEach(function(s){ if((s.order||0) > maxOrder) maxOrder = s.order; });
       try{
-        await db.collection("stores").add({ name: storeName, order: maxOrder + 1 });
+        await withUndo("店舗を追加（" + storeName + "）", function(){ return db.collection("stores").add({ name: storeName, order: maxOrder + 1 }); });
       }catch(err){ console.error(err); alert("店舗の追加に失敗しました。\n\n原因：" + errText(err)); }
       addingStore = false;
       renderGrid();
@@ -3337,13 +3621,14 @@
       };
       if(!db){ return; }
       try{
+        var mLabel = machineLabelPlain({ machineNo: payload.machineNo, type: payload.type, model: payload.model });
         if(id){
-          await db.collection("machines").doc(id).update(payload);
+          await withUndo("機械を編集（" + mLabel + "）", function(){ return db.collection("machines").doc(id).update(payload); });
         } else {
           payload.storeId = selectedStoreId;
           payload.repairs = [];
           payload.createdAt = Date.now();
-          await db.collection("machines").add(payload);
+          await withUndo("機械を追加（" + mLabel + "）", function(){ return db.collection("machines").add(payload); });
         }
       }catch(err){ console.error(err); alert("保存に失敗しました。もう一度お試しください。\n\n原因：" + errText(err)); }
       addingMachine = false; editingMachineId = null;
@@ -3375,7 +3660,7 @@
         resolvedAt: cVals.resolvedAt || (isResolving ? nowLocalDatetime() : null)
       };
       try{
-        await applyCaseUpdate(cMachineId, entryData, !cCaseId, cCaseId || null);
+        await withUndo("エラー・修理履歴を更新（" + machineLabelPlain(machinesMap.get(cMachineId) || {}) + "）", function(){ return applyCaseUpdate(cMachineId, entryData, !cCaseId, cCaseId || null); });
       }catch(err){ console.error(err); alert("保存に失敗しました。もう一度お試しください。\n\n原因：" + errText(err)); }
       addingRepairFor = null; editingCaseId = null;
       renderDetail();
@@ -3404,7 +3689,7 @@
       var id = confirmDeleteMachine;
       closeModal();
       if(db && id){
-        try{ await db.collection("machines").doc(id).delete(); }
+        try{ await withUndo("機械を削除（" + label + "）", function(){ return db.collection("machines").doc(id).delete(); }); }
         catch(err){ console.error(err); alert("削除に失敗しました。\n\n原因：" + errText(err)); }
       }
       renderDetail();
@@ -3436,10 +3721,13 @@
       if(db && id){
         try{
           var toDelete = machinesForStore(id);
-          for(var i=0;i<toDelete.length;i++){
-            await db.collection("machines").doc(toDelete[i].id).delete();
-          }
-          await db.collection("stores").doc(id).delete();
+          var delStore = storesMap.get(id);
+          await withUndo("店舗を削除（" + (delStore ? delStore.name : "") + "・機械" + toDelete.length + "台）", async function(){
+            for(var i=0;i<toDelete.length;i++){
+              await db.collection("machines").doc(toDelete[i].id).delete();
+            }
+            await db.collection("stores").doc(id).delete();
+          });
         }catch(err){ console.error(err); alert("削除に失敗しました。\n\n原因：" + errText(err)); }
       }
       view = "grid"; selectedStoreId = null;
@@ -3455,7 +3743,7 @@
     if(!value || !db) { return; }
     var current = storesMap.get(id);
     if(current && current.name === value) return;
-    try{ await db.collection("stores").doc(id).update({ name: value }); }
+    try{ await withUndo("店舗名を変更（" + (current ? current.name : "") + " → " + value + "）", function(){ return db.collection("stores").doc(id).update({ name: value }); }); }
     catch(err){ console.error(err); }
   }
 

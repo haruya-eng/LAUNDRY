@@ -343,6 +343,12 @@
   .quick-header{ display:flex; align-items:center; gap:12px; margin-bottom:6px; }
   .quick-success{ background:var(--ok-bg); color:var(--ok); border:1px solid var(--ok); border-radius:8px; padding:14px; text-align:center; font-weight:700; margin-bottom:14px; }
   .quick-link{ text-align:center; margin-top:10px; }
+  .quick-card .r-top{ display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+  .quick-card .r-top > span:first-child{ display:inline-flex; gap:6px; flex-wrap:wrap; align-items:center; }
+  .quick-card .r-date{ font-size:12px; color:var(--ink-soft); }
+  .quick-card .r-desc{ font-size:13px; line-height:1.5; }
+  .quick-card .r-foot{ font-size:11.5px; color:var(--ink-faint); margin-top:6px; display:flex; gap:12px; flex-wrap:wrap; }
+  .quick-card .m-sub{ font-size:12px; color:var(--ink-soft); display:flex; gap:10px; flex-wrap:wrap; }
 
   /* ---------- Bulk import drop zone / preview ---------- */
   .drop-zone{
@@ -363,6 +369,8 @@
   .imp-warn{ color:var(--warn); }
 
   /* ---------- Store-level events ---------- */
+  .tile-pending{ font-size:11.5px; font-weight:700; color:var(--progress); background:var(--progress-bg); border-radius:6px; padding:3px 7px; align-self:flex-start; }
+  .chip[data-status="pending"].active{ background:var(--progress); }
   .tile-event{ font-size:11.5px; font-weight:700; color:var(--warn); background:var(--warn-bg); border-radius:6px; padding:3px 7px; align-self:flex-start; }
   .tile.has-event{ box-shadow:inset 0 -3px 0 var(--warn); }
   .chip[data-status="events"].active{ background:var(--warn); }
@@ -499,7 +507,7 @@
 (function(){
   "use strict";
 
-  var APP_VERSION = "2026.12.03-a（入力中に画面が作り直されて文字が消える問題を修正）";
+  var APP_VERSION = "2026.12.04-a（運転できるが修理待ち・機械ごとに記録）";
   var STORE_COUNT = 41;
 
   var STATUSES = {
@@ -522,7 +530,7 @@
     resolved: { label:"復旧済み", css:"st-normal" }
   };
 
-  var REPAIR_CATS = ["エラー対応","定期点検","水漏れ・給水","異音・振動","部品交換","その他"];
+  var REPAIR_CATS = ["エラー対応","定期点検","水漏れ・給水","異音・振動","部品交換","ドア・外装・パッキン","その他"];
 
   /* ---------------- state ---------------- */
   var db = null;
@@ -1017,7 +1025,7 @@
       var wb = XLSX.utils.book_new();
       var stores = storesSorted();
       var r1 = [["店舗名","機械番号","種別","メーカー・型番","シリアル番号","容量","設置日","メモ"]];
-      var r2 = [["店舗名","機械番号","種別","メーカー・型番","発生日","エラー番号","エラー内容","現在の状態","業者名","業者への連絡日時","訪問予定日","訪問日","対応内容","復旧日時","担当者","お客様対応・備考"]];
+      var r2 = [["店舗名","機械番号","種別","メーカー・型番","発生日","エラー番号","不具合・エラーの内容","現在の状態","修理の状況","業者名","業者への連絡日時","訪問予定日","訪問日","対応内容","修理済の日時","担当者","お客様対応・備考"]];
       stores.forEach(function(s){
         var ms = machinesForStore(s.id);
         if(!ms.length) r1.push([s.name,"","","","","","",""]);
@@ -1025,7 +1033,7 @@
           r1.push([s.name, m.machineNo || "", m.type || "", m.model || "", m.serial || "", m.capacityKg || "", fmtDate(m.installDate), m.notes || ""]);
           (Array.isArray(m.repairs) ? m.repairs : []).forEach(function(r){
             r2.push([s.name, m.machineNo || "", m.type || "", m.model || "", fmtDate(r.date), r.errorCode || "", r.errorDescription || "",
-              (STATUSES[normalizeStatus(r.resultStatus)] || {}).label || "", r.vendorName || "", fmtDateTime(r.vendorContactedAt),
+              (STATUSES[normalizeStatus(r.resultStatus)] || {}).label || "", (isPendingRepair(r) ? "修理待ち（運転可）・" : "") + REPAIR_STATE[repairStateOf(r)], r.vendorName || "", fmtDateTime(r.vendorContactedAt),
               r.visitScheduledAt || "", r.visitedAt || "", r.responseNotes || r.description || "", fmtDateTime(r.resolvedAt), r.handledBy || "", r.notes || ""]);
           });
         });
@@ -1288,7 +1296,7 @@
 
   function severityRank(storeId){
     var agg = storeAggregateStatus(storeId);
-    var hasEv = openEventsOf(storesMap.get(storeId)).length > 0;
+    var hasEv = openEventsOf(storesMap.get(storeId)).length > 0 || pendingMachineCount(storeId) > 0;
     if(agg === null) return hasEv ? 1.5 : 99; // unregistered sinks to the bottom
     if(agg === "normal" && hasEv) return 0.5;
     return STATUS_ORDER.indexOf(agg);          // stopped=0, normal=1
@@ -1409,6 +1417,39 @@
     return m.machineNo ? ('<span class="store-tag">No.'+escapeHtml(m.machineNo)+'</span>') : "";
   }
 
+  /* 「運転状況」と「修理の状況」は別々に持つ：
+     使用中止＋修理前/手配済 … 運転できない（機械は「使用中止」）
+     正常稼働＋修理前/手配済 … 運転はできるが修理待ち（機械は「正常稼働」のまま、「修理待ち」の印）
+     修理済 … 完了（機械は正常稼働） */
+  var REPAIR_STATE = { before:"修理前", arranged:"業者手配済", done:"修理済" };
+  function repairStateOf(r){
+    if(r.repairState && REPAIR_STATE[r.repairState]) return r.repairState;
+    if(r.caseStatus === "resolved" || (!r.caseStatus && normalizeStatus(r.resultStatus) === "normal")) return "done";
+    return (r.vendorName || r.vendorContactedAt) ? "arranged" : "before";
+  }
+  function isOpenCase(r){ return repairStateOf(r) !== "done"; }
+  function isStoppingCase(r){ return isOpenCase(r) && normalizeStatus(r.resultStatus) === "stopped"; }
+  function isPendingRepair(r){ return isOpenCase(r) && normalizeStatus(r.resultStatus) === "normal"; }
+  function deriveMachineStatus(repairs){ return repairs.some(isStoppingCase) ? "stopped" : "normal"; }
+  function pendingRepairsOf(m){ return (m && Array.isArray(m.repairs)) ? m.repairs.filter(isPendingRepair) : []; }
+  function pendingMachineCount(storeId){
+    var n = 0;
+    machinesMap.forEach(function(m){ if((!storeId || m.storeId === storeId) && pendingRepairsOf(m).length) n++; });
+    return n;
+  }
+  function caseBadgesHtml(r){
+    var st = repairStateOf(r);
+    if(isPendingRepair(r)){
+      return '<span class="badge st-progress">修理待ち</span><span class="badge st-normal">運転可</span>'+
+        (st === "arranged" ? '<span class="badge st-warn">業者手配済</span>' : '');
+    }
+    var caseInfo = r.caseStatus ? CASE_STATUS[r.caseStatus] : null;
+    var statusInfo = STATUSES[normalizeStatus(r.resultStatus)];
+    return (caseInfo ? '<span class="badge '+caseInfo.css+'">'+caseInfo.label+'</span>' : '')+
+      (statusInfo ? '<span class="badge '+statusInfo.css+'">'+statusInfo.label+'</span>' : '')+
+      (st === "arranged" ? '<span class="badge st-warn">業者手配済</span>' : '');
+  }
+
   async function applyCaseUpdate(machineId, entryData, isNew, caseId){
     var m = machinesMap.get(machineId);
     var repairs = (m && Array.isArray(m.repairs)) ? m.repairs.slice() : [];
@@ -1424,7 +1465,7 @@
       }
     }
     await db.collection("machines").doc(machineId).update({
-      repairs: repairs, status: entryData.resultStatus, updatedAt: Date.now()
+      repairs: repairs, status: deriveMachineStatus(repairs), updatedAt: Date.now()
     });
   }
 
@@ -1494,7 +1535,8 @@
   function renderLegend(){
     var html = STATUS_KEYS.map(function(k){
       return '<span><span class="d" style="background:'+STATUSES[k].color+'"></span>'+STATUSES[k].label+'</span>';
-    }).join("") + '<span><span class="d" style="background:var(--warn)"></span>店舗の出来事（対応中）</span>'+
+    }).join("") + '<span><span class="d" style="background:var(--progress)"></span>修理待ち（運転可）</span>'+
+      '<span><span class="d" style="background:var(--warn)"></span>店舗の出来事（対応中）</span>'+
       '<span><span class="d" style="background:var(--line)"></span>未登録（機械なし）</span>';
     document.getElementById("legendRow").innerHTML = html;
   }
@@ -1529,6 +1571,12 @@
         '<span class="n">'+openEventTotal()+'</span>店舗の出来事'+
       '</button>'
     );
+    chips.push(
+      '<button class="chip'+(statusFilter === "pending" ? " active" : "")+'" data-status="pending" data-action="filter-status">'+
+        '<span class="dot" style="background:var(--progress)"></span>'+
+        '<span class="n">'+pendingMachineCount()+'</span>修理待ち'+
+      '</button>'
+    );
     document.getElementById("summaryChips").innerHTML = chips.join("");
   }
 
@@ -1545,7 +1593,8 @@
 
       var matchesSearch = !q || s.name.toLowerCase().indexOf(q) !== -1 || s.id.indexOf(q) !== -1 || ("店舗"+pad2(s.order)).indexOf(q) !== -1;
       var evs = openEventsOf(s);
-      var matchesFilter = !statusFilter || (statusFilter === "events" ? evs.length > 0 : agg === statusFilter);
+      var pendN = pendingMachineCount(s.id);
+      var matchesFilter = !statusFilter || (statusFilter === "events" ? evs.length > 0 : (statusFilter === "pending" ? pendN > 0 : agg === statusFilter));
       var dim = !(matchesSearch && matchesFilter);
 
       var metaParts = [];
@@ -1559,6 +1608,7 @@
         '<div class="top"><span class="no">No.'+pad2(s.order)+'</span><span class="porthole '+portholeClass+'"></span></div>'+
         '<div class="name">'+escapeHtml(s.name)+'</div>'+
         '<div class="meta">'+(machines.length? machines.length+"台・":"") + metaParts.join(" ")+'</div>'+
+        (pendN ? '<div class="tile-pending">修理待ち '+pendN+'台</div>' : '')+
         (evs.length ? '<div class="tile-event">'+escapeHtml(evs[0].category || "出来事")+(evs.length > 1 ? " ほか"+(evs.length-1)+"件" : "")+'</div>' : '')+
       '</button>';
     }).join("");
@@ -1739,7 +1789,7 @@
       '<div class="machine-row" data-action="toggle-machine" data-id="'+m.id+'">'+
         '<div class="machine-icon" style="color:var(--ink-soft)">'+typeInfo.icon()+'</div>'+
         '<div class="machine-info">'+
-          '<div class="m-title">'+machineNoBadge(m)+' <span class="m-type">'+escapeHtml(typeInfo.label)+'</span> <span class="badge '+statusInfo.css+'">'+statusInfo.label+'</span></div>'+
+          '<div class="m-title">'+machineNoBadge(m)+' <span class="m-type">'+escapeHtml(typeInfo.label)+'</span> <span class="badge '+statusInfo.css+'">'+statusInfo.label+'</span>'+(pendingRepairsOf(m).length ? ' <span class="badge st-progress">修理待ち</span>' : '')+'</div>'+
           '<div class="m-sub">'+
             (m.capacityKg!=null && m.capacityKg!==""? '<span>'+escapeHtml(m.capacityKg)+'</span>':'')+
             (m.serial? '<span class="mono">S/N '+escapeHtml(m.serial)+'</span>':'')+
@@ -1768,19 +1818,21 @@
       '<div class="form-grid">'+
         field("区分","category","select", REPAIR_CATS.map(function(c){return {v:c,l:c};}), entry.category || "エラー対応") +
         field("エラー番号","errorCode","text", null, entry.errorCode || "") +
-        field("エラー内容","errorDescription","text", null, entry.errorDescription || "") +
+        field("不具合・エラーの内容","errorDescription","text", null, entry.errorDescription || "") +
         field("発生日","date","date", null, entry.date || new Date().toISOString().slice(0,10)) +
-        field("対応後の状態","resultStatus","select", STATUS_KEYS.map(function(k){return {v:k,l:STATUSES[k].label};}), (entry.resultStatus ? normalizeStatus(entry.resultStatus) : "stopped")) +
+        field("運転状況","operating","select", [{v:"stopped",l:"運転できない（使用中止）"},{v:"running",l:"運転できる（通常運転）"}],
+          (entry.id && !(normalizeStatus(entry.resultStatus) === "stopped" && isOpenCase(entry))) ? "running" : "stopped") +
+        field("修理の状況","repairState","select", [{v:"before",l:"修理前（未手配）"},{v:"arranged",l:"業者手配済"},{v:"done",l:"修理済（完了）"}], entry.id ? repairStateOf(entry) : "before") +
         field("業者名","vendorName","text", null, entry.vendorName || "") +
         field("業者への連絡日時","vendorContactedAt","datetime-local", null, entry.vendorContactedAt || "") +
         field("訪問予定日","visitScheduledAt","date", null, entry.visitScheduledAt || "") +
         field("訪問日","visitedAt","date", null, entry.visitedAt || "") +
         field("担当者","handledBy","text", null, entry.handledBy || "") +
-        field("復旧日時","resolvedAt","datetime-local", null, entry.resolvedAt || "") +
+        field("修理済の日時","resolvedAt","datetime-local", null, entry.resolvedAt || "") +
       '</div>'+
       '<div class="field" style="margin-bottom:10px;"><label>対応内容</label><textarea data-field="responseNotes" placeholder="業者による確認・修理内容など">'+escapeHtml(entry.responseNotes||entry.description||"")+'</textarea></div>'+
       '<div class="field" style="margin-bottom:4px;"><label>備考</label><textarea data-field="notes">'+escapeHtml(entry.notes||"")+'</textarea></div>'+
-      '<p style="font-size:11.5px;color:var(--ink-soft);margin:0 0 14px;">「対応後の状態」で「正常稼働」を選んで保存すると、復旧処理として記録され、機械のステータスが正常稼働に戻ります。</p>'+
+      '<p style="font-size:11.5px;color:var(--ink-soft);margin:0 0 14px;">「運転状況」を「運転できる」にして修理の状況を「修理前」「業者手配済」にすると、機械は正常稼働のまま「修理待ち」と表示されます。「修理済」にすると完了として記録されます。「運転できない」のまま修理が終わっていない間は、機械は使用中止です。</p>'+
       '<div class="form-actions">'+
         '<button class="btn ghost" data-action="cancel-case-form">キャンセル</button>'+
         '<button class="btn primary" data-action="save-case" data-machine-id="'+machineId+'" data-case-id="'+id+'">'+(isEdit?"保存する":"記録を追加")+'</button>'+
@@ -1807,8 +1859,7 @@
         '<span class="r-date mono">'+escapeHtml(dateLabel)+'</span>'+
         (r.category? '<span class="r-cat">'+escapeHtml(r.category)+'</span>':'')+
         (r.errorCode? '<span class="r-cat mono">No.'+escapeHtml(r.errorCode)+'</span>':'')+
-        (caseInfo? '<span class="badge '+caseInfo.css+'">'+caseInfo.label+'</span>' : '')+
-        (statusInfo? '<span class="badge '+statusInfo.css+'">'+statusInfo.label+'</span>' : '')+
+        caseBadgesHtml(r)+
       '</div>'+
       (r.errorDescription? '<div class="r-desc"><b>'+escapeHtml(r.errorDescription)+'</b></div>' : '')+
       ((r.responseNotes||r.description)? '<div class="r-desc">'+escapeHtml(r.responseNotes||r.description)+'</div>' : '')+
@@ -2370,11 +2421,11 @@
     if(quickReportDone === "error"){
       html += '<div class="quick-success">エラーが発生しました。この機械は使用中止です。業者による確認が必要です。</div>';
     } else if(quickReportDone === "resolved"){
-      html += '<div class="quick-success">修理完了を報告しました。この機械は正常稼働に戻りました。ご対応ありがとうございました。</div>';
+      html += '<div class="quick-success">修理完了を報告しました。ご対応ありがとうございました。</div>';
     }
 
     var machineStatus = normalizeStatus(machine.status);
-    var openCase = repairs.find(function(r){ return normalizeStatus(r.resultStatus) === "stopped"; });
+    var openCase = repairs.find(isStoppingCase);
 
     if(machineStatus === "stopped" && openCase){
       // Vendor-facing flow: this machine is currently stopped under an open case.
@@ -2405,6 +2456,24 @@
         '</div>';
       }
     } else {
+      // 運転はできるが修理待ちの内容がある場合：修理が終わった方（業者）が、ここから完了を報告する
+      var pendings = repairs.filter(isPendingRepair);
+      if(pendings.length){
+        html += '<div class="quick-label">修理待ちの内容（修理が終わった方は、ここから報告してください）</div>';
+        pendings.slice(0, 3).forEach(function(pc){
+          html += '<div class="quick-card">'+
+            '<div class="r-top"><span>'+caseBadgesHtml(pc)+'</span><span class="r-date mono">'+escapeHtml(fmtDate(pc.date || pc.createdAt))+'</span></div>'+
+            (pc.category ? '<div class="m-sub" style="margin-top:6px;"><span>'+escapeHtml(pc.category)+'</span>'+(pc.errorCode ? '<span>エラー番号 '+escapeHtml(pc.errorCode)+'</span>' : '')+'</div>' : '')+
+            (pc.errorDescription ? '<div class="r-desc" style="margin-top:4px;"><b>'+escapeHtml(pc.errorDescription)+'</b></div>' : '')+
+            (pc.notes ? '<div class="r-desc" style="margin-top:4px;color:var(--ink-faint);">備考: '+escapeHtml(pc.notes)+'</div>' : '')+
+            ((pc.vendorName || pc.visitScheduledAt) ? '<div class="r-foot">'+(pc.vendorName ? '<span>業者: '+escapeHtml(pc.vendorName)+'</span>' : '')+(pc.visitScheduledAt ? '<span>訪問予定: '+escapeHtml(fmtDate(pc.visitScheduledAt))+'</span>' : '')+'</div>' : '')+
+            '<div class="field" style="margin:12px 0;"><label>対応内容（あれば）</label><textarea data-field="responseNotes" placeholder="例：パッキンを交換"></textarea></div>'+
+            '<div class="form-actions"><button class="btn primary" data-action="save-quick-resolve" data-id="'+machine.id+'" data-case-id="'+pc.id+'" style="width:100%;justify-content:center;">修理完了を報告する</button></div>'+
+          '</div>';
+        });
+        html += '<div class="quick-label">新しくエラーを見つけた場合</div>';
+      }
+
       // Normal flow: machine is usable, anyone finding a problem reports it here.
       html += '<div class="quick-card">'+
         '<h3 style="margin:0 0 12px;font-size:14px;font-weight:700;">エラーを報告する</h3>'+
@@ -2967,7 +3036,7 @@
   function exportStoreExcel(storeId){
     var store = storesMap.get(storeId);
     var machines = machinesForStore(storeId);
-    var headers = ["号機番号","種別","メーカー・型番","シリアル番号","発生日","エラー番号","エラー内容","現在の状態","業者名","業者への連絡日時","訪問予定日","訪問日","対応内容","復旧日時","担当者","お客様対応・備考"];
+    var headers = ["号機番号","種別","メーカー・型番","シリアル番号","発生日","エラー番号","不具合・エラーの内容","現在の状態","修理の状況","業者名","業者への連絡日時","訪問予定日","訪問日","対応内容","修理済の日時","担当者","お客様対応・備考"];
     var rows = [headers];
     machines.forEach(function(m){
       var repairs = Array.isArray(m.repairs) ? m.repairs.slice().sort(function(a,b){ return (b.createdAt||0)-(a.createdAt||0); }) : [];
@@ -2981,6 +3050,7 @@
           r.errorCode || "",
           r.errorDescription || "",
           (STATUSES[normalizeStatus(r.resultStatus)] || {}).label || "",
+          (isPendingRepair(r) ? "修理待ち（運転可）・" : "") + REPAIR_STATE[repairStateOf(r)],
           r.vendorName || "",
           fmtDateTime(r.vendorContactedAt),
           r.visitScheduledAt || "",
@@ -3084,8 +3154,7 @@
     return '<div class="repair-item">'+
       '<div class="r-top">'+
         '<span class="r-date mono">'+escapeHtml(dateLabel)+'</span>'+
-        (caseInfo? '<span class="badge '+caseInfo.css+'">'+caseInfo.label+'</span>':'')+
-        (statusInfo? '<span class="badge '+statusInfo.css+'">'+statusInfo.label+'</span>':'')+
+        caseBadgesHtml(r)+
       '</div>'+
       '<div class="m-sub" style="margin:6px 0;"><b>'+escapeHtml(row.storeName)+'</b> ・ '+escapeHtml(row.machineLabel)+(row.serial? ' ・ <span class="mono">S/N '+escapeHtml(row.serial)+'</span>':'')+' ・ '+escapeHtml(r.category||"")+(r.errorCode? ' ・ エラー番号 '+escapeHtml(r.errorCode):'')+'</div>'+
       (r.errorDescription? '<div class="r-desc"><b>'+escapeHtml(r.errorDescription)+'</b></div>':'')+
@@ -3536,6 +3605,7 @@
         responseNotes: "", handledBy: "", notes: eqVals.notes || "",
         resultStatus: "stopped",
         caseStatus: "open",
+        repairState: "before",
         resolvedAt: null
       };
       try{
@@ -3562,6 +3632,7 @@
           responseNotes: rqVals.responseNotes || "",
           resultStatus: "normal",
           caseStatus: "resolved",
+          repairState: "done",
           resolvedAt: new Date().toISOString()
         }, false, rqCaseId);
         quickReportDone = "resolved";
@@ -3641,8 +3712,9 @@
       var cMachineId = target.getAttribute("data-machine-id");
       var cCaseId = target.getAttribute("data-case-id");
       if(!db){ return; }
-      var resultStatus = cVals.resultStatus || "stopped";
-      var isResolving = (resultStatus === "normal");
+      var repState = REPAIR_STATE[cVals.repairState] ? cVals.repairState : "before";
+      var isResolving = (repState === "done");
+      var resultStatus = isResolving ? "normal" : (cVals.operating === "running" ? "normal" : "stopped");
       var entryData = {
         date: cVals.date || new Date().toISOString().slice(0,10),
         category: cVals.category || "",
@@ -3657,7 +3729,8 @@
         notes: cVals.notes || "",
         resultStatus: resultStatus,
         caseStatus: isResolving ? "resolved" : "open",
-        resolvedAt: cVals.resolvedAt || (isResolving ? nowLocalDatetime() : null)
+        repairState: repState,
+        resolvedAt: isResolving ? (cVals.resolvedAt || nowLocalDatetime()) : null
       };
       try{
         await withUndo("エラー・修理履歴を更新（" + machineLabelPlain(machinesMap.get(cMachineId) || {}) + "）", function(){ return applyCaseUpdate(cMachineId, entryData, !cCaseId, cCaseId || null); });
